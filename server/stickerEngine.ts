@@ -58,6 +58,15 @@ function ensureTmpDir(): void {
   if (!fs.existsSync(TMP_DIR)) fs.mkdirSync(TMP_DIR, { recursive: true });
 }
 
+function isValidOggOpusBuffer(buf: Buffer | null | undefined): buf is Buffer {
+  return Boolean(
+    buf &&
+      buf.length > 100 &&
+      buf.subarray(0, 4).toString('ascii') === 'OggS' &&
+      buf.includes(Buffer.from('OpusHead'))
+  );
+}
+
 function throwIfAborted(signal?: AbortSignal): void {
   if (!signal?.aborted) return;
   const reason = signal.reason;
@@ -683,15 +692,6 @@ export async function buildSticker(opts: StickerBuildOptions): Promise<StickerBu
               : ['-probesize', '2M', '-analyzeduration', '2M', '-fflags', '+genpts+discardcorrupt']),
           ];
 
-          const preInputLimit =
-            mode === 'fast' &&
-            !isOverride &&
-            !decodedInputFps &&
-            probe.durationSec > 18 &&
-            pass.duration > 0;
-          if (preInputLimit) {
-            ffArgs.push('-t', (pass.duration + 0.5).toFixed(2));
-          }
           if (decodedInputFps && !isOverride) {
             ffArgs.push('-framerate', String(decodedInputFps));
           }
@@ -701,9 +701,6 @@ export async function buildSticker(opts: StickerBuildOptions): Promise<StickerBu
             extractAudioNow && opts.withAudio && useSeparateAudio && opts.audioInputPath
           );
           if (attachSeparateAudio && opts.audioInputPath) {
-            if (preInputLimit) {
-              ffArgs.push('-t', pass.duration.toFixed(2));
-            }
             ffArgs.push('-i', opts.audioInputPath);
           }
 
@@ -797,9 +794,15 @@ export async function buildSticker(opts: StickerBuildOptions): Promise<StickerBu
             }
           };
 
+          const readValidatedAudio = (): Buffer | null => {
+            if (!extractAudioNow || !opts.withAudio || !fs.existsSync(outOggPath)) return null;
+            const buf = fs.readFileSync(outOggPath);
+            return isValidOggOpusBuffer(buf) ? buf : null;
+          };
+
           try {
             await runFfmpegPass(pass, extractAudioNow, 'fast');
-            if (mustProduceAudio && (!fs.existsSync(outOggPath) || fs.statSync(outOggPath).size <= 100)) {
+            if (mustProduceAudio && !readValidatedAudio()) {
               throw new Error('Áudio não extraído no fast pass.');
             }
           } catch (fastErr) {
@@ -810,7 +813,7 @@ export async function buildSticker(opts: StickerBuildOptions): Promise<StickerBu
             );
             try {
               await runFfmpegPass(pass, extractAudioNow, 'safe');
-              if (mustProduceAudio && (!fs.existsSync(outOggPath) || fs.statSync(outOggPath).size <= 100)) {
+              if (mustProduceAudio && !readValidatedAudio()) {
                 throw new Error('Áudio não extraído no modo seguro.');
               }
             } catch (safeErr) {
@@ -827,10 +830,7 @@ export async function buildSticker(opts: StickerBuildOptions): Promise<StickerBu
           if (webp.length === 0) {
             throw new Error('O motor de conversão gerou uma figurinha vazia.');
           }
-          const audio =
-            extractAudioNow && opts.withAudio && fs.existsSync(outOggPath) && fs.statSync(outOggPath).size > 100
-              ? fs.readFileSync(outOggPath)
-              : null;
+          const audio = readValidatedAudio();
           return { webp, audio };
         };
 
@@ -877,7 +877,7 @@ export async function buildSticker(opts: StickerBuildOptions): Promise<StickerBu
         const firstPass = await encodeWebpPass(passes[0], opts.withAudio);
         let audioBuffer = firstPass.audio;
 
-        if (opts.withAudio && (!audioBuffer || audioBuffer.length === 0)) {
+        if (opts.withAudio && !isValidOggOpusBuffer(audioBuffer)) {
           throw new Error('Proteção de áudio: não foi possível extrair o áudio do vídeo.');
         }
 
@@ -900,6 +900,58 @@ export async function buildSticker(opts: StickerBuildOptions): Promise<StickerBu
           }
         }
 
+        // Sound stickers in WhatsApp require animated WebP chunks (ANIM/ANMF).
+        // If a short or single-frame video collapsed into a static VP8 frame, pad to >=2 frames via libwebp_anim.
+        if (
+          opts.withAudio &&
+          probe.isAnimated &&
+          !(rawWebp.includes(Buffer.from('ANIM')) || rawWebp.includes(Buffer.from('ANMF')))
+        ) {
+          try {
+            const padSec = Math.max(1, Math.min(10, finalDuration || 1));
+            const baseVf = buildSquareFilter(opts.framing, 8, false, 480);
+            await execFileAsync(
+              'ffmpeg',
+              [
+                '-y',
+                '-threads',
+                '1',
+                '-i',
+                effectiveInputPath,
+                '-t',
+                padSec.toFixed(2),
+                '-vf',
+                `${baseVf},tpad=stop_mode=clone:stop_duration=${padSec.toFixed(2)}`,
+                '-t',
+                padSec.toFixed(2),
+                '-an',
+                '-vcodec',
+                'libwebp_anim',
+                '-loop',
+                '0',
+                '-preset',
+                'default',
+                '-compression_level',
+                '1',
+                '-q:v',
+                '58',
+                '-vsync',
+                'cfr',
+                outWebpPath,
+              ],
+              { timeout: 30000, signal }
+            );
+            if (fs.existsSync(outWebpPath)) {
+              const paddedWebp = fs.readFileSync(outWebpPath);
+              if (paddedWebp.length > 0 && paddedWebp.length <= targetMaxBytes) {
+                rawWebp = paddedWebp;
+              }
+            }
+          } catch {
+            // Keep encoded WebP if padding pass fails
+          }
+        }
+
         // Keep Opus audio synced when fallback pass shortened video duration
         if (
           audioBuffer &&
@@ -914,12 +966,19 @@ export async function buildSticker(opts: StickerBuildOptions): Promise<StickerBu
               ['-y', '-t', finalDuration.toFixed(2), '-i', outOggPath, '-c:a', 'copy', outOggTrimPath],
               { timeout: 10000, signal }
             );
-            if (fs.existsSync(outOggTrimPath) && fs.statSync(outOggTrimPath).size > 100) {
-              audioBuffer = fs.readFileSync(outOggTrimPath);
+            if (fs.existsSync(outOggTrimPath)) {
+              const trimmedBuf = fs.readFileSync(outOggTrimPath);
+              if (isValidOggOpusBuffer(trimmedBuf)) {
+                audioBuffer = trimmedBuf;
+              }
             }
           } catch {
             // Keep original audioBuffer on trim fallback failure
           }
+        }
+
+        if (opts.withAudio && !isValidOggOpusBuffer(audioBuffer)) {
+          throw new Error('Proteção de áudio: áudio inválido ao finalizar a figurinha.');
         }
 
         const encodeMs = Date.now() - encodeStart;

@@ -1499,7 +1499,8 @@ async function resolveViaYtDlp(
   url: URL,
   platform: SupportedPlatform,
   maxMb = 35,
-  externalSignal?: AbortSignal
+  externalSignal?: AbortSignal,
+  requireAudio = false
 ): Promise<DownloadedMedia | null> {
   throwIfAborted(externalSignal);
   if (!(await hasYtDlpBinary())) {
@@ -1539,11 +1540,22 @@ async function resolveViaYtDlp(
       { timeout: 30000, signal: externalSignal }
     );
     if (fs.existsSync(outTemplate) && fs.statSync(outTemplate).size > 0) {
+      const verified = await verifyDownloadedMediaWithFfprobe(outTemplate, externalSignal);
+      if (!verified.playable || (requireAudio && (!verified.hasAnimation || !verified.hasAudio))) {
+        safeUnlink(outTemplate);
+        return null;
+      }
       return {
         filePath: outTemplate,
         platform,
         mimeType: 'video/mp4',
         isVideo: true,
+        probed: {
+          isAnimated: verified.hasAnimation,
+          hasAudio: verified.hasAudio,
+          durationSec: verified.durationSec,
+          videoCodec: verified.videoCodec,
+        },
       };
     }
   } catch (err) {
@@ -2014,7 +2026,8 @@ export async function downloadSocialMedia(
   maxDownloadMb = 50,
   requireVideo = false,
   externalSignal?: AbortSignal,
-  redirectDepth = 0
+  redirectDepth = 0,
+  requireAudio = requireVideo
 ): Promise<DownloadedMedia> {
   throwIfAborted(externalSignal);
   const check = validateSocialMediaUrl(rawUrl);
@@ -2025,6 +2038,7 @@ export async function downloadSocialMedia(
   const safeMaxMb = Math.max(5, Math.min(100, Number(maxDownloadMb) || 50));
   const maxBytes = safeMaxMb * 1024 * 1024;
   const { url, platform } = check;
+  let sawSilentVideo = false;
 
   const tryDownloadCandidate = async (
     candidate: ResolvedMediaCandidate,
@@ -2072,6 +2086,14 @@ export async function downloadSocialMedia(
         return null;
       }
 
+      const candidateHasAudio = verified.hasAudio || Boolean(savedAudio?.filePath);
+      if (requireAudio && !candidateHasAudio) {
+        sawSilentVideo = true;
+        safeUnlink(saved.filePath);
+        safeUnlink(savedAudio?.filePath);
+        return null;
+      }
+
       return {
         filePath: saved.filePath,
         audioFilePath: savedAudio?.filePath,
@@ -2081,7 +2103,7 @@ export async function downloadSocialMedia(
         sourceTitle: candidate.title,
         probed: {
           isAnimated: verified.hasAnimation,
-          hasAudio: verified.hasAudio || Boolean(savedAudio?.filePath),
+          hasAudio: candidateHasAudio,
           durationSec: verified.durationSec,
           videoCodec: verified.videoCodec,
         },
@@ -2111,7 +2133,8 @@ export async function downloadSocialMedia(
           maxDownloadMb,
           requireVideo,
           externalSignal,
-          redirectDepth + 1
+          redirectDepth + 1,
+          requireAudio
         );
       }
     }
@@ -2124,6 +2147,9 @@ export async function downloadSocialMedia(
         'x'
       );
       if (hit) return hit;
+      if (requireAudio && sawSilentVideo) {
+        throw new Error('Proteção de áudio: esse vídeo do X está sem som. Marque "Sem áudio".');
+      }
       throw new Error('Não foi possível baixar essa mídia direta do X.');
     }
 
@@ -2136,11 +2162,14 @@ export async function downloadSocialMedia(
     );
     if (hit) return hit;
 
-    const yt = await resolveViaYtDlp(canonicalUrl, 'x', safeMaxMb, externalSignal);
+    const yt = await resolveViaYtDlp(canonicalUrl, 'x', safeMaxMb, externalSignal, requireAudio);
     if (yt) return yt;
 
     if (requireVideo && sawImageOnly) {
       throw new Error('Proteção de áudio: esse post do X contém apenas imagem (sem som). Marque "Sem áudio".');
+    }
+    if (requireAudio && sawSilentVideo) {
+      throw new Error('Proteção de áudio: esse vídeo do X não possui áudio (GIF ou mudo). Marque "Sem áudio".');
     }
     throw new Error('Não foi possível baixar essa mídia do X no momento.');
   }
@@ -2154,6 +2183,9 @@ export async function downloadSocialMedia(
         'tiktok'
       );
       if (hit) return hit;
+      if (requireAudio && sawSilentVideo) {
+        throw new Error('Proteção de áudio: esse vídeo do TikTok está sem som. Marque "Sem áudio".');
+      }
       throw new Error('Não foi possível baixar essa mídia direta do TikTok.');
     }
 
@@ -2172,9 +2204,12 @@ export async function downloadSocialMedia(
       if (hit) return hit;
     }
 
-    const yt = await resolveViaYtDlp(canonicalTtUrl, 'tiktok', safeMaxMb, externalSignal);
+    const yt = await resolveViaYtDlp(canonicalTtUrl, 'tiktok', safeMaxMb, externalSignal, requireAudio);
     if (yt) return yt;
 
+    if (requireAudio && sawSilentVideo) {
+      throw new Error('Proteção de áudio: esse vídeo do TikTok está sem som. Marque "Sem áudio".');
+    }
     throw new Error('Não foi possível baixar esse vídeo do TikTok no momento.');
   }
 
@@ -2187,6 +2222,9 @@ export async function downloadSocialMedia(
         'instagram'
       );
       if (hit) return hit;
+      if (requireAudio && sawSilentVideo) {
+        throw new Error('Proteção de áudio: esse vídeo do Instagram está sem som. Marque "Sem áudio".');
+      }
       throw new Error('Não foi possível baixar essa mídia direta do Instagram.');
     }
 
@@ -2248,16 +2286,19 @@ export async function downloadSocialMedia(
       }
     } catch (err) {
       if (externalSignal?.aborted) throw err;
-      const yt = await resolveViaYtDlp(canonicalIgUrl, 'instagram', safeMaxMb, externalSignal);
+      const yt = await resolveViaYtDlp(canonicalIgUrl, 'instagram', safeMaxMb, externalSignal, requireAudio);
       if (yt) return yt;
       throw err;
     }
 
-    const yt = await resolveViaYtDlp(canonicalIgUrl, 'instagram', safeMaxMb, externalSignal);
+    const yt = await resolveViaYtDlp(canonicalIgUrl, 'instagram', safeMaxMb, externalSignal, requireAudio);
     if (yt) return yt;
 
     if (requireVideo && sawImageOnly) {
       throw new Error('Proteção de áudio: esse post do Instagram contém apenas foto (sem som). Marque "Sem áudio".');
+    }
+    if (requireAudio && sawSilentVideo) {
+      throw new Error('Proteção de áudio: esse vídeo do Instagram está sem áudio. Marque "Sem áudio".');
     }
     if (brokenEmbedDetected) {
       throw new Error('Esse vídeo ou post do Instagram foi removido, é privado ou o link está indisponível.');
@@ -2271,9 +2312,10 @@ export async function downloadSocialMedia(
     isHlsPlaylistUrl(url.toString()) ||
     /\.(?:mp4|mov|webm|mkv|avi|m4v|gif|jpe?g|png|webp|heic|avif)(?:\?|$)/i.test(url.pathname);
   if (looksDirectMedia) {
+    let savedDirect: { filePath: string; contentType: string } | null = null;
     try {
       const isImg = isImageExtensionUrl(url.toString());
-      const saved = await streamMediaToFile(
+      savedDirect = await streamMediaToFile(
         url.toString(),
         isImg ? '.jpg' : '.mp4',
         maxBytes,
@@ -2281,13 +2323,32 @@ export async function downloadSocialMedia(
         undefined,
         externalSignal
       );
-      return {
-        filePath: saved.filePath,
-        platform: 'web',
-        mimeType: saved.contentType,
-        isVideo: !isImg || saved.contentType.startsWith('video/') || saved.contentType.includes('gif'),
-      };
+      const verifiedDirect = await verifyDownloadedMediaWithFfprobe(savedDirect.filePath, externalSignal);
+      if (!verifiedDirect.playable) {
+        safeUnlink(savedDirect.filePath);
+      } else if (requireAudio && (!verifiedDirect.hasAnimation || !verifiedDirect.hasAudio)) {
+        sawSilentVideo = verifiedDirect.hasAnimation;
+        safeUnlink(savedDirect.filePath);
+      } else {
+        return {
+          filePath: savedDirect.filePath,
+          platform: 'web',
+          mimeType: savedDirect.contentType,
+          isVideo:
+            verifiedDirect.hasAnimation ||
+            !isImg ||
+            savedDirect.contentType.startsWith('video/') ||
+            savedDirect.contentType.includes('gif'),
+          probed: {
+            isAnimated: verifiedDirect.hasAnimation,
+            hasAudio: verifiedDirect.hasAudio,
+            durationSec: verifiedDirect.durationSec,
+            videoCodec: verifiedDirect.videoCodec,
+          },
+        };
+      }
     } catch (err) {
+      safeUnlink(savedDirect?.filePath);
       if (externalSignal?.aborted) throw err;
     }
   }
@@ -2319,11 +2380,14 @@ export async function downloadSocialMedia(
   if (webRace.hit) return webRace.hit;
 
   // 4c. Try yt-dlp (handles YouTube/Shorts, Facebook, Reddit, Kwai, Pinterest, Threads, Vimeo, etc.)
-  const ytWeb = await resolveViaYtDlp(url, 'web', safeMaxMb, externalSignal);
+  const ytWeb = await resolveViaYtDlp(url, 'web', safeMaxMb, externalSignal, requireAudio);
   if (ytWeb) return ytWeb;
 
   if (requireVideo && webRace.sawImageOnly) {
     throw new Error('Proteção de áudio: esse link contém apenas imagem (sem som). Marque "Sem áudio".');
+  }
+  if (requireAudio && sawSilentVideo) {
+    throw new Error('Proteção de áudio: esse vídeo está sem faixa de áudio. Marque "Sem áudio".');
   }
   throw new Error('Não foi possível baixar o vídeo ou imagem desse link.');
 }
